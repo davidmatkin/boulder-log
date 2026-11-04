@@ -238,12 +238,16 @@ function parseBackup(text) {
 // ---------- interval timer (separate storage key; never touches boulderlog-v1) ----------
 const TIMER_KEY = "boulderlog-timer-v1";
 const TIMER_PRESETS = {
-  recruit: { name: "Recruitment Pulls", desc: "5s effort · 5s · ×4 · 3min · 3 sets", work: 5, restRep: 5, reps: 4, restSet: 180, sets: 3, prep: 10 },
-  density: { name: "Density Hangs", desc: "30s hang · 15s · ×3 · 4min · 3 grips", work: 30, restRep: 15, reps: 3, restSet: 240, sets: 3, prep: 10 },
-  repeat: { name: "5:5 Repeaters", desc: "5s on · 5s off · ×6 · 1min · 3 sets", work: 5, restRep: 5, reps: 6, restSet: 60, sets: 3, prep: 10 },
-  hammer: { name: "Hammer Iso (elbow)", desc: "25s hold · 35s · ×4 · 1 set", work: 25, restRep: 35, reps: 4, restSet: 0, sets: 1, prep: 8 },
-  tabata: { name: "Classic Tabata", desc: "20s on · 10s off · ×8 · 1 set", work: 20, restRep: 10, reps: 8, restSet: 0, sets: 1, prep: 10 },
+  // David's actual warm-up protocols (Oct 2026). repCue / setCue are optional voice cues on those rests.
+  fold:     { name: "Forward fold",        desc: "10s hold · 5s · ×5 · 3 sets",   work: 10, restRep: 5,  reps: 5, restSet: 60, sets: 3, prep: 10 },
+  deadhang: { name: "Dead hang",           desc: "10s hang · ×1 · 5 sets",        work: 10, restRep: 0,  reps: 1, restSet: 60, sets: 5, prep: 10 },
+  lockoff:  { name: "Lock-off 90°",        desc: "10s hold · ×1 · 3 sets",        work: 10, restRep: 0,  reps: 1, restSet: 60, sets: 3, prep: 10 },
+  goblet:   { name: "Goblet squat",        desc: "45s hold · ×1 · 3 sets",        work: 45, restRep: 0,  reps: 1, restSet: 60, sets: 3, prep: 10 },
+  wrist:    { name: "Wrist-flexor hold",   desc: "40s hold · 10s · ×2 · 2 sets",  work: 40, restRep: 10, reps: 2, restSet: 60, sets: 2, prep: 10, repCue: "Switch arms" },
+  fingers:  { name: "Finger warm-up 5:5",  desc: "5s on · 5s off · ×5 · 3 sets",  work: 5,  restRep: 5,  reps: 5, restSet: 60, sets: 3, prep: 10 },
+  recruit:  { name: "Recruitment pulls",   desc: "5s on · 5s off · ×4 · 90s · 6 sets (alt hands)", work: 5, restRep: 5, reps: 4, restSet: 90, sets: 6, prep: 10, setCue: "Switch hands" },
 };
+const MANUAL_LEAD_IN = 5; // seconds of "get ready" after a manual "Next set" tap, so hands can leave the phone
 const TIMER_FIELDS = [
   { k: "work", label: "Work", note: "effort / hang (s)", min: 1, max: 120, step: 1 },
   { k: "restRep", label: "Rest between reps", note: "seconds", min: 0, max: 600, step: 5 },
@@ -1126,10 +1130,10 @@ function History({ sessions, entries, onDelete, onDeleteEntry, onShare, onEdit }
 
 function TimerView() {
   const saved = useRef((() => { try { return JSON.parse(localStorage.getItem(TIMER_KEY) || "null") || {}; } catch { return {}; } })()).current;
-  const [cfg, setCfg] = useState({ ...TIMER_PRESETS.recruit, ...(saved.cfg || {}) });
+  const [cfg, setCfg] = useState({ ...TIMER_PRESETS.fold, ...(saved.cfg || {}) });
   const [sound, setSound] = useState(saved.sound !== false);
   const [voice, setVoice] = useState(saved.voice !== false);
-  const [manual, setManual] = useState(!!saved.manual);
+  const [manual, setManual] = useState(saved.manual !== undefined ? !!saved.manual : true); // superset-style by default
   const [cfgOpen, setCfgOpen] = useState(false);
   const [disp, setDisp] = useState(() => ({ status: "idle", type: null, remain: cfg.prep > 0 ? cfg.prep : cfg.work, dur: 0, rep: 0, set: 0, elapsed: 0 }));
   const eng = useRef({ status: "idle", sched: [], idx: 0, endAt: 0, startedAt: 0, remainPaused: 0, lastTick: null, id: null });
@@ -1141,10 +1145,10 @@ function TimerView() {
 
   const cue = {
     work: () => { if (soundRef.current) beep(880, 0.18, 0.4); if (voiceRef.current) speak("Go"); },
-    restRep: () => { if (soundRef.current) beep(440, 0.16, 0.3); },
+    restRep: () => { if (soundRef.current) beep(440, 0.16, 0.3); if (voiceRef.current && cfg.repCue) speak(cfg.repCue); },
     setDone: (n) => {
       if (soundRef.current) { beep(660, 0.12); setTimeout(() => beep(660, 0.12), 150); setTimeout(() => beep(660, 0.2), 300); }
-      if (voiceRef.current) speak("Set " + n + " done");
+      if (voiceRef.current) speak(cfg.setCue || "Set " + n + " done");
     },
     tick: () => { if (soundRef.current) beep(1200, 0.05, 0.25); },
     prep: () => { if (voiceRef.current) speak("Get ready"); },
@@ -1230,7 +1234,13 @@ function TimerView() {
       if (!E.id) E.id = setInterval(tick, 100);
       return;
     }
-    if (E.status === "waiting") { keepAwake(); enterPhase(E.idx + 1); return; }
+    if (E.status === "waiting") {
+      keepAwake();
+      const next = E.sched[E.idx + 1];
+      E.sched.splice(E.idx + 1, 0, { type: "prep", dur: MANUAL_LEAD_IN, rep: 0, set: next ? next.set : cfg.sets });
+      enterPhase(E.idx + 1);
+      return;
+    }
     if (E.status === "running") return;
     const sched = buildSchedule();
     if (!sched.length) return;
@@ -1350,6 +1360,7 @@ function TimerView() {
             <div key={f.k} style={{
               display: "flex", alignItems: "center", justifyContent: "space-between",
               padding: "9px 0", borderTop: i ? "1px solid #24262c" : "none",
+              opacity: f.k === "restRep" && cfg.reps === 1 ? 0.35 : 1, // no between-rep rest with a single rep
             }}>
               <label style={{ fontSize: 14 }}>
                 {f.label}
