@@ -47,8 +47,30 @@ const ENTRY_PLACEHOLDER = {
   note: "Anything worth remembering — travel, sleep, motivation, gym conditions.",
 };
 const DAY_AFTER = ["better", "same", "worse"];
-const DAY_TYPES = ["A", "B", "C"]; // A = limit/projecting (off the effort trend), B = flash-grade average, C = above it
-// Sessions that belong on the effort trend: not an A day, and not an empty accidental session.
+const DAY_TYPES = ["A", "B", "C"]; // stored values; A = limit/projecting (off the effort trend), B = flash-grade average, C = above it
+const DAY_NAME = { A: "Limit", B: "Mastery", C: "Capacity" }; // display names only — storage keeps A/B/C
+const dayName = (t) => DAY_NAME[t] || t;
+// Rest before climb i in seconds, or null when either neighbour's time can't be trusted
+// (a climb added later has no timestamp; a climb logged late is flagged time_unknown).
+const restBefore = (cs, i) => {
+  if (i <= 0) return null;
+  const a = cs[i - 1], b = cs[i];
+  if (!a.ts || !b.ts || a.time_unknown || b.time_unknown) return null;
+  return (b.ts - a.ts) / 1000;
+};
+// Every climb carries a stable id; records from before Dec 2026 get one derived from their timestamp.
+const withClimbIds = (sessions) => sessions.map((s) => {
+  if (!s.climbs || s.climbs.every((c) => c.id)) return s;
+  const seen = new Set(s.climbs.map((c) => c.id).filter(Boolean));
+  return { ...s, climbs: s.climbs.map((c, i) => {
+    if (c.id) return c;
+    let id = "C" + (c.ts || `${s.id}-${i}`);
+    while (seen.has(id)) id += "x";
+    seen.add(id);
+    return { ...c, id };
+  }) };
+});
+// Sessions that belong on the effort trend: not a Limit (A) day, and not an empty accidental session.
 const onTrend = (s) => s.day_type !== "A" && (s.legacy || (s.climbs || []).length > 0);
 const DAY_AFTER_COLOR = { better: "#6BBF8A", same: "#c9ccd6", worse: "#E0A93E" };
 const KEY = "boulderlog-v1";
@@ -95,8 +117,8 @@ function sessionStats(s) {
   });
   let restSum = 0, restN = 0;
   for (let i = 1; i < climbs.length; i++) {
-    const gap = (climbs[i].ts - climbs[i - 1].ts) / 1000;
-    if (gap > 5 && gap < 3600) { restSum += gap; restN += 1; }
+    const gap = restBefore(climbs, i);
+    if (gap != null && gap > 5 && gap < 3600) { restSum += gap; restN += 1; }
   }
   return {
     climbs: climbs.length, effort, sends, sendScore,
@@ -124,12 +146,12 @@ function download(name, text, type = "text/markdown") {
 }
 
 // ---------- sharing suite (6a/6b/6c) ----------
-const SCHEMA_VERSION = 2; // v2 adds session.day_type; v1 backups import unchanged
+const SCHEMA_VERSION = 3; // v2: session.day_type. v3: climb id / time_unknown / added / edited. Older backups import unchanged
 
 function sessionShareText(s) {
   const st = sessionStats(s);
   const L = [];
-  L.push(`# Boulder Log — ${s.date} ${s.label || ""}${s.day_type ? ` [${s.day_type} day]` : ""}`.trimEnd());
+  L.push(`# Boulder Log — ${s.date} ${s.label || ""}${s.day_type ? ` [${dayName(s.day_type)} day]` : ""}`.trimEnd());
   L.push(`Problems: ${st.climbs} | Effort: ${st.effort}${s.legacy ? "" : ` | Sends: ${st.sends} (${st.sendScore})`}`);
   const led = ledger(st.dist);
   if (led) L.push(`Ledger: ${led}`);
@@ -138,7 +160,8 @@ function sessionShareText(s) {
   if (cs.length) {
     L.push("Climbs:");
     cs.forEach((c, i) => {
-      const rest = i > 0 ? Math.round((c.ts - cs[i - 1].ts) / 1000) : null;
+      const gap = restBefore(cs, i);
+      const rest = gap != null ? Math.round(gap) : null;
       const tags = [c.system ? `system${c.name ? ` "${c.name}"` : ""}` : "", c.angle, c.style].filter(Boolean).join(" ");
       const bits = [gradeLabel(c), typeLabel(climbType(c)), qualityLabel(c.quality), tags, !c.sent ? `effort V${c.perceived}` : "", c.note].filter(Boolean).join(" ");
       L.push(`- ${bits}${rest != null ? ` (rest ${rest}s)` : ""}`);
@@ -169,7 +192,7 @@ function digestText(data, maxChars = 4000) {
       sess.forEach((s) => {
         const st = sessionStats(s);
         const led = ledger(st.dist);
-        L.push(`- ${s.date}${s.day_type ? ` [${s.day_type} day]` : ""} ${st.climbs}p, effort ${st.effort}${led ? `, ${led}` : ""}`);
+        L.push(`- ${s.date}${s.day_type ? ` [${dayName(s.day_type)} day]` : ""} ${st.climbs}p, effort ${st.effort}${led ? `, ${led}` : ""}`);
         const extra = [];
         if (s.day_after) extra.push(`day-after: ${s.day_after.status}${s.day_after.note ? ` ${s.day_after.note}` : ""}`);
         if (s.notes) extra.push(`notes: ${s.notes.replace(/\n/g, " ")}`);
@@ -319,6 +342,7 @@ function BoulderLog() {
       const have = new Set(d.sessions.map((s) => s.id));
       const gone = new Set(d.deleted);
       LEGACY.forEach((l) => { if (!have.has(l.id) && !gone.has(l.id)) d.sessions.push(l); });
+      d.sessions = withClimbIds(d.sessions);
       setData(d);
       // storage self-test: write a probe and read it back
       try {
@@ -358,7 +382,7 @@ function BoulderLog() {
   const active = data.sessions.find((s) => !s.legacy && !s.ended);
   const climbs = active?.climbs || [];
   const last = climbs[climbs.length - 1];
-  const restSince = last ? (now - last.ts) / 1000 : null;
+  const restSince = last && last.ts && !last.time_unknown ? (now - last.ts) / 1000 : null;
   const stats = active ? sessionStats(active) : null;
 
   const update = (fn) => setData((d) => ({ ...d, sessions: d.sessions.map(fn) }));
@@ -374,7 +398,7 @@ function BoulderLog() {
     const mb = typeof gym === "string" ? gym : null; // "MB3"/"MB4" discs carry a fixed effort value
     const postedNum = mb ? MB_PTS[mb] : gym;
     const percNum = typeof perceived === "string" ? MB_PTS[perceived] : perceived;
-    const c = { ts: Date.now(), gym: postedNum, perceived: percNum, type, sent: type !== "fell", quality: "", system: !!mb, name: "", angle: "", style: "", note: "" };
+    const c = { id: "C" + Date.now(), ts: Date.now(), gym: postedNum, perceived: percNum, type, sent: type !== "fell", quality: "", system: !!mb, name: "", angle: "", style: "", note: "" };
     if (mb) c.mb = mb;
     update((s) => (s.id === active.id ? { ...s, climbs: [...s.climbs, c] } : s));
     setSelGrade(null);
@@ -450,7 +474,7 @@ function BoulderLog() {
     const { backup, newS, newE } = importPreview;
     setData((d) => ({
       ...d,
-      sessions: [...d.sessions, ...newS],
+      sessions: [...d.sessions, ...withClimbIds(newS)],
       entries: [...(d.entries || []), ...newE],
       deleted: Array.from(new Set([...(d.deleted || []), ...(backup.deleted || [])])),
     }));
@@ -657,7 +681,7 @@ function BoulderLog() {
                           const p = pts(c.sent ? c.gym : c.perceived);
                           cum += p;
                           return (
-                            <tr key={c.ts}>
+                            <tr key={c.id || i}>
                               <td style={{ padding: "2px 8px 2px 0" }}>{i + 1}</td>
                               <td style={{ paddingRight: 8 }}>{c.sent ? gradeLabel(c) : `${gradeLabel(c)}→e${c.perceived}`}</td>
                               <td style={{ paddingRight: 8 }}>{typeLabel(climbType(c))}</td>
@@ -675,14 +699,14 @@ function BoulderLog() {
 
               {/* day type + gym */}
               <div style={ui.sectionLabel}>DAY TYPE · GYM</div>
-              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <div style={{ display: "flex", gap: 6 }}>
                 {DAY_TYPES.map((t) => (
                   <button key={t} onClick={() => patchSession({ day_type: active.day_type === t ? null : t })}
-                    style={{ ...ui.chip, padding: "7px 14px", fontWeight: 700, ...(active.day_type === t ? ui.chipOn : {}) }}>{t}</button>
+                    style={{ ...ui.chip, flex: 1, padding: "8px 6px", fontWeight: 700, ...(active.day_type === t ? ui.chipOn : {}) }}>{dayName(t)}</button>
                 ))}
-                <input style={{ ...ui.input, flex: 1, minWidth: 0, marginLeft: 6 }} placeholder="gym"
-                  value={active.label || ""} onChange={(e) => patchSession({ label: e.target.value })} />
               </div>
+              <input style={{ ...ui.input, width: "100%", boxSizing: "border-box", marginTop: 8 }} placeholder="gym"
+                value={active.label || ""} onChange={(e) => patchSession({ label: e.target.value })} />
 
               {/* grade holds */}
               <div style={ui.sectionLabel}>{mode === "fell" ? "GRADE-LEVEL EFFORT OF THE ATTEMPT" : "GRADE"}</div>
@@ -796,7 +820,7 @@ function BoulderLog() {
 
               {/* goal + exercises */}
               <div style={ui.sectionLabel}>SESSION GOAL</div>
-              <input style={{ ...ui.input, width: "100%" }} placeholder="e.g. 5 V3s & 5 V4s"
+              <input style={{ ...ui.input, width: "100%", boxSizing: "border-box" }} placeholder="e.g. 5 V3s & 5 V4s"
                 value={active.goal} onChange={(e) => patchSession({ goal: e.target.value })} />
 
               <div style={ui.sectionLabel}>WARM-UP & EXERCISES (narrative)</div>
@@ -956,9 +980,169 @@ function MonthlySends({ sessions }) {
   );
 }
 
+// Correct a past session's climbs: edit any field, insert a missed climb, delete with confirm.
+// Order is the array order. An inserted climb has no timestamp, so the rests on both sides of it are unknown.
+function ClimbEditor({ climbs, onChange }) {
+  const [form, setForm] = useState(null); // { at: index being edited | null, insertAt: index for a new climb | null, ...fields }
+  const [confirmDel, setConfirmDel] = useState(null);
+  const blank = { grade: null, type: "repeat", perceived: null, quality: "", system: false, name: "", angle: "", style: "", note: "", time_unknown: false };
+  const openEdit = (i) => {
+    const c = climbs[i];
+    setConfirmDel(null);
+    setForm({ at: i, insertAt: null, grade: c.mb || c.gym, type: climbType(c), perceived: c.sent ? c.gym : c.perceived, quality: qualityLabel(c.quality || ""),
+      system: !!c.system, name: c.name || "", angle: c.angle || "", style: c.style || "", note: c.note || "", time_unknown: !!c.time_unknown });
+  };
+  const openAdd = (i) => { setConfirmDel(null); setForm({ ...blank, at: null, insertAt: i }); };
+  const isSend = form && form.type !== "fell";
+  const valid = form && form.grade != null && (isSend || form.perceived != null);
+  const save = () => {
+    if (!valid) return;
+    const mb = typeof form.grade === "string" ? form.grade : null;
+    const gym = mb ? MB_PTS[mb] : form.grade;
+    const fields = { gym, perceived: isSend ? gym : form.perceived, type: form.type, sent: isSend, quality: isSend ? form.quality : "",
+      system: form.system, name: form.name.trim(), angle: form.angle, style: form.style, note: form.note };
+    const cs = [...climbs];
+    if (form.at != null) {
+      const next = { ...cs[form.at], ...fields, edited: true };
+      if (mb) next.mb = mb; else delete next.mb;
+      if (form.time_unknown || next.added) next.time_unknown = true; else delete next.time_unknown;
+      cs[form.at] = next;
+    } else {
+      const next = { id: "C" + Date.now() + "a", ts: null, ...fields, added: true, time_unknown: true };
+      if (mb) next.mb = mb;
+      cs.splice(form.insertAt, 0, next);
+    }
+    onChange(cs);
+    setForm(null);
+  };
+  const remove = (i) => { onChange(climbs.filter((_, j) => j !== i)); setConfirmDel(null); setForm(null); };
+  const chip = (on) => ({ ...ui.chip, ...(on ? ui.chipOn : {}) });
+
+  const formCard = form && (
+    <div style={{ border: "1px solid #E0A93E", borderRadius: 10, padding: 10, margin: "6px 0" }}>
+      <b style={{ fontSize: 13 }}>{form.at != null ? `Edit climb ${form.at + 1}` : "Add a missed climb"}</b>
+      {form.at == null && (
+        <div style={{ ...ui.chipRow, marginTop: 8 }}>
+          <span style={ui.chipLabel}>Position</span>
+          <button style={{ ...ui.chip, width: 36, height: 32, padding: 0, fontSize: 18 }} disabled={form.insertAt === 0}
+            onClick={() => setForm({ ...form, insertAt: Math.max(0, form.insertAt - 1) })}>↑</button>
+          <span style={{ fontSize: 13, fontVariantNumeric: "tabular-nums" }}>climb {form.insertAt + 1} of {climbs.length + 1}</span>
+          <button style={{ ...ui.chip, width: 36, height: 32, padding: 0, fontSize: 18 }} disabled={form.insertAt === climbs.length}
+            onClick={() => setForm({ ...form, insertAt: Math.min(climbs.length, form.insertAt + 1) })}>↓</button>
+        </div>
+      )}
+      <div style={ui.chipRow}>
+        <span style={ui.chipLabel}>Grade</span>
+        {DISCS.map((g) => (
+          <button key={g} style={chip(form.grade === g)}
+            onClick={() => setForm({ ...form, grade: g, system: typeof g === "string" ? true : form.system })}>
+            {typeof g === "string" ? g : `V${g}`}
+          </button>
+        ))}
+      </div>
+      <div style={ui.chipRow}>
+        <span style={ui.chipLabel}>Type</span>
+        {[...SEND_TYPES, "fell"].map((ty) => (
+          <button key={ty} style={chip(typeLabel(form.type) === typeLabel(ty))}
+            onClick={() => setForm({ ...form, type: ty, perceived: ty === "fell" && form.perceived == null && typeof form.grade === "number" ? form.grade : form.perceived })}>
+            {typeLabel(ty)}
+          </button>
+        ))}
+      </div>
+      {!isSend && (
+        <div style={ui.chipRow}>
+          <span style={ui.chipLabel}>Effort</span>
+          {DISCS.filter((g) => typeof g === "number").map((g) => (
+            <button key={g} style={chip(form.perceived === g)} onClick={() => setForm({ ...form, perceived: g })}>V{g}</button>
+          ))}
+        </div>
+      )}
+      {isSend && (
+        <div style={ui.chipRow}>
+          <span style={ui.chipLabel}>Grade check</span>
+          {QUALITIES.map((q) => (
+            <button key={q} style={chip(form.quality === q)} onClick={() => setForm({ ...form, quality: form.quality === q ? "" : q })}>{q}</button>
+          ))}
+        </div>
+      )}
+      <div style={ui.chipRow}>
+        <button style={chip(form.system)} onClick={() => setForm({ ...form, system: !form.system })}>system wall</button>
+        <input style={{ ...ui.input, flex: 1, minWidth: 0 }} placeholder="problem name" value={form.name}
+          onChange={(e) => setForm({ ...form, name: e.target.value })} />
+      </div>
+      <div style={ui.chipRow}>
+        {ANGLES.map((a) => (
+          <button key={a} style={chip(form.angle === a)} onClick={() => setForm({ ...form, angle: form.angle === a ? "" : a })}>{a}</button>
+        ))}
+      </div>
+      <div style={ui.chipRow}>
+        {STYLES.map((a) => (
+          <button key={a} style={chip(form.style === a)} onClick={() => setForm({ ...form, style: form.style === a ? "" : a })}>{a}</button>
+        ))}
+      </div>
+      <textarea style={{ ...ui.textarea, marginTop: 10 }} rows={2} placeholder="Note on this climb…" value={form.note}
+        onChange={(e) => setForm({ ...form, note: e.target.value })} />
+      {form.at != null && !climbs[form.at].added ? (
+        <div style={ui.chipRow}>
+          <button style={chip(form.time_unknown)} onClick={() => setForm({ ...form, time_unknown: !form.time_unknown })}>
+            {form.time_unknown ? "✓ time unknown (logged late)" : "mark time unknown (logged late)"}
+          </button>
+        </div>
+      ) : (
+        <div style={{ fontSize: 11, color: "#8b8f98", marginTop: 8 }}>Added later — no time is recorded, so the rest before and after it shows as unknown.</div>
+      )}
+      <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+        <button style={{ ...ui.primary, flex: 2, padding: 11, fontSize: 14, opacity: valid ? 1 : 0.35 }} disabled={!valid} onClick={save}>Save climb</button>
+        <button style={{ ...ui.ghost, flex: 1, padding: 10 }} onClick={() => setForm(null)}>Cancel</button>
+      </div>
+      {form.at != null && (confirmDel === form.at ? (
+        <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+          <button style={{ ...ui.chip, color: "#D95545", borderColor: "#D95545" }} onClick={() => remove(form.at)}>Yes, delete this climb</button>
+          <button style={ui.chip} onClick={() => setConfirmDel(null)}>Keep it</button>
+        </div>
+      ) : (
+        <button style={{ ...ui.linkBtn, padding: "8px 0 0" }} onClick={() => setConfirmDel(form.at)}>delete this climb</button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div style={{ borderTop: "1px solid #33363e", marginTop: 10, paddingTop: 8 }}>
+      <div style={{ ...ui.sectionLabel, margin: "0 0 4px" }}>CLIMBS — TAP TO CORRECT</div>
+      {form && form.insertAt === 0 && formCard}
+      {climbs.map((c, i) => {
+        const gap = restBefore(climbs, i);
+        const restText = i === 0 ? "" : gap == null ? "rest unknown" : `rest ${mmss(gap)}`;
+        const flags = [c.added ? "added later" : c.time_unknown ? "time unknown" : ""].filter(Boolean).join(" · ");
+        return (
+          <React.Fragment key={c.id || i}>
+            {form && form.at === i ? formCard : (
+              <button disabled={!!form} onClick={() => openEdit(i)}
+                style={{ display: "block", width: "100%", textAlign: "left", background: "none", border: "none", borderTop: i ? "1px solid #24262c" : "none",
+                  padding: "8px 0", cursor: form ? "default" : "pointer", color: "#c9ccd6", fontSize: 13, opacity: form ? 0.45 : 1 }}>
+                <span style={{ fontFamily: "ui-monospace, monospace", color: "#8b8f98" }}>{String(i + 1).padStart(2, " ")}. </span>
+                <b style={{ color: "#f2efe8" }}>{gradeLabel(c)}</b> {typeLabel(climbType(c))}
+                {c.sent && c.quality ? ` (${qualityLabel(c.quality)})` : ""}{!c.sent ? ` · effort V${c.perceived}` : ""}
+                {c.system ? ` · system${c.name ? ` "${c.name}"` : ""}` : ""}
+                <span style={{ color: "#8b8f98", fontSize: 12 }}>{restText ? ` · ${restText}` : ""}{flags ? ` · ${flags}` : ""}</span>
+                {c.note && <span style={{ display: "block", color: "#8b8f98", fontSize: 12, fontStyle: "italic", paddingLeft: 26 }}>{c.note}</span>}
+              </button>
+            )}
+            {form && form.insertAt === i + 1 && formCard}
+          </React.Fragment>
+        );
+      })}
+      {!form && (
+        <button style={{ ...ui.linkBtn, display: "block", padding: "10px 0 0" }} onClick={() => openAdd(climbs.length)}>+ add a missed climb</button>
+      )}
+    </div>
+  );
+}
+
 function History({ sessions, entries, onDelete, onDeleteEntry, onShare, onEdit }) {
   const [confirmId, setConfirmId] = useState(null);
   const [editId, setEditId] = useState(null);
+  const [climbsId, setClimbsId] = useState(null); // session whose climb list is open for editing
   const [draft, setDraft] = useState(null);
   const startEdit = (s) => {
     setEditId(s.id);
@@ -997,7 +1181,7 @@ function History({ sessions, entries, onDelete, onDeleteEntry, onShare, onEdit }
           <circle key={i} cx={x(i)} cy={y(v)} r="3.5" fill={chron[i].legacy ? "#8b8f98" : "#E0A93E"} />
         ))}
       </svg>
-      <div style={{ fontSize: 11, color: "#8b8f98", margin: "6px 0 14px" }}>grey dots = notebook sessions · A days and empty sessions are not plotted</div>
+      <div style={{ fontSize: 11, color: "#8b8f98", margin: "6px 0 14px" }}>grey dots = notebook sessions · Limit days and empty sessions are not plotted</div>
       <MonthlySends sessions={sessions} />
 
       {items.map((it) => {
@@ -1042,14 +1226,14 @@ function History({ sessions, entries, onDelete, onDeleteEntry, onShare, onEdit }
           return (
             <div key={s.id} style={{ ...ui.card, border: "1px solid #E0A93E" }}>
               <b>Edit {fmtDate(s.date)}</b>
-              <div style={{ ...ui.chipRow, marginTop: 10 }}>
+              <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
                 {DAY_TYPES.map((t) => (
                   <button key={t} onClick={() => setDraft({ ...draft, day_type: draft.day_type === t ? null : t })}
-                    style={{ ...ui.chip, padding: "7px 14px", fontWeight: 700, ...(draft.day_type === t ? ui.chipOn : {}) }}>{t}</button>
+                    style={{ ...ui.chip, flex: 1, padding: "8px 6px", fontWeight: 700, ...(draft.day_type === t ? ui.chipOn : {}) }}>{dayName(t)}</button>
                 ))}
-                <input style={{ ...ui.input, flex: 1, minWidth: 0 }} placeholder="gym"
-                  value={draft.label} onChange={(e) => setDraft({ ...draft, label: e.target.value })} />
               </div>
+              <input style={{ ...ui.input, width: "100%", boxSizing: "border-box", marginTop: 8 }} placeholder="gym"
+                value={draft.label} onChange={(e) => setDraft({ ...draft, label: e.target.value })} />
               <input style={{ ...ui.input, width: "100%", boxSizing: "border-box", marginTop: 10 }} placeholder="goal"
                 value={draft.goal} onChange={(e) => setDraft({ ...draft, goal: e.target.value })} />
               <textarea style={{ ...ui.textarea, marginTop: 10 }} rows={5} placeholder="warm-up & exercises"
@@ -1077,9 +1261,9 @@ function History({ sessions, entries, onDelete, onDeleteEntry, onShare, onEdit }
         return (
           <div key={s.id} style={ui.card}>
             <div style={{ display: "flex", justifyContent: "space-between" }}>
-              <b>{fmtDate(s.date)} · {s.label}{s.legacy ? " (notebook)" : ""}{s.day_type && s.day_type !== "A" ? ` · ${s.day_type} day` : ""}</b>
+              <b>{fmtDate(s.date)} · {s.label}{s.legacy ? " (notebook)" : ""}{s.day_type && s.day_type !== "A" ? ` · ${dayName(s.day_type)} day` : ""}</b>
               {s.day_type === "A"
-                ? <b style={{ color: "#8b8f98" }}>A day</b>
+                ? <b style={{ color: "#8b8f98" }}>{dayName("A")} day</b>
                 : <b style={{ color: "#E0A93E" }}>{st.effort}</b>}
             </div>
             <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 13, color: "#c9ccd6", marginTop: 4 }}>
@@ -1118,8 +1302,16 @@ function History({ sessions, entries, onDelete, onDeleteEntry, onShare, onEdit }
               <div style={{ display: "flex", gap: 14 }}>
                 <button style={{ ...ui.linkBtn, padding: "6px 0 0" }} onClick={() => onShare(sessionShareText(s))}>share</button>
                 <button style={{ ...ui.linkBtn, padding: "6px 0 0" }} onClick={() => startEdit(s)}>edit</button>
+                {!s.legacy && (
+                  <button style={{ ...ui.linkBtn, padding: "6px 0 0" }} onClick={() => setClimbsId(climbsId === s.id ? null : s.id)}>
+                    {climbsId === s.id ? "close climbs" : "climbs"}
+                  </button>
+                )}
                 <button style={{ ...ui.linkBtn, padding: "6px 0 0" }} onClick={() => setConfirmId(s.id)}>delete</button>
               </div>
+            )}
+            {climbsId === s.id && !s.legacy && (
+              <ClimbEditor climbs={s.climbs || []} onChange={(cs) => onEdit(s.id, { climbs: cs })} />
             )}
           </div>
         );
